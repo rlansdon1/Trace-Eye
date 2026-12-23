@@ -59,6 +59,13 @@ input[type=range]{flex:1;min-width:0;height:36px;accent-color:var(--hot)}
 #show{position:fixed;right:10px;bottom:calc(var(--bot) + 10px);background:var(--panel)}
 #swatchFull{position:fixed;inset:0;z-index:9;display:flex;align-items:flex-end;justify-content:center;padding:calc(var(--bot) + 30px)}
 input[type=file]{display:none}
+#pinLayer{position:fixed;inset:0;touch-action:none;z-index:1}
+#marks{position:fixed;inset:0;pointer-events:none;z-index:1}
+.mark{position:absolute;width:40px;height:40px;margin:-20px 0 0 -20px;border-radius:50%;border:3px solid var(--hot);box-shadow:0 0 0 2px rgba(0,0,0,.6)}
+.mark.found{width:24px;height:24px;margin:-12px 0 0 -12px;border-color:var(--go)}
+#pinPanel{position:fixed;left:0;right:0;bottom:0;z-index:4;background:var(--panel);border-radius:20px 20px 0 0;padding:12px 12px calc(12px + var(--bot));display:flex;flex-direction:column;gap:8px}
+#pinPanel p{margin:0;font-size:14px;font-weight:600;line-height:1.35}
+#pinPanel .row button{font-size:13px;padding:6px 2px}
 @media (prefers-reduced-motion:reduce){button:active{transform:none}#xpfill{transition:none}}
 </style>
 </head>
@@ -70,6 +77,14 @@ input[type=file]{display:none}
   <div id="camMsg">Starting camera…</div>
 </div>
 
+<div id="pinLayer" hidden></div>
+<div id="marks"></div>
+<div id="pinPanel" hidden>
+  <p id="pinText"></p>
+  <div class="row"><button data-shape="auto">Auto shape</button><button data-shape="letter">Letter</button><button data-shape="a4">A4</button><button data-shape="square">Square</button></div>
+  <div class="row"><button id="pinCancel">Cancel</button><button id="pinClear">Clear</button><button id="pinOk" class="go">Pin it</button></div>
+</div>
+
 <div id="xpbar"><div id="xpfill"></div></div>
 <div id="coach">
   <div id="coachText"><span id="coachMain"></span><span id="coachSub"></span></div>
@@ -78,6 +93,7 @@ input[type=file]{display:none}
 </div>
 
 <div id="side">
+  <button id="pinBtn">Pin dots</button>
   <button id="lock">Lock</button>
   <button id="peek">Hold to peek</button>
 </div>
@@ -158,6 +174,7 @@ input[type=file]{display:none}
 <div class="sheet" id="s-more" hidden>
   <h2>More <button data-close>Close</button></h2>
   <div class="grid3">
+    <button id="follow" hidden>Follow dots</button>
     <button id="realign">Bumped? Realign</button>
     <button id="rec">Record timelapse</button>
     <button id="snap">Progress photo</button>
@@ -180,7 +197,7 @@ input[type=file]{display:none}
 var $=function(id){return document.getElementById(id)};
 var all=function(q){return Array.prototype.slice.call(document.querySelectorAll(q))};
 var cam=$('cam'),art=$('art'),actx=art.getContext('2d'),stage=$('stage');
-var DEF={x:0,y:0,s:1,r:0,flip:1,locked:false,bw:false,ct:100,op:60,mode:'photo',ink:'#ff2d95',amt:9,grid:false,tiles:0,tile:0,done:[],kind:null,starter:null};
+var DEF={x:0,y:0,s:1,r:0,flip:1,locked:false,bw:false,ct:100,op:60,mode:'photo',ink:'#ff2d95',amt:9,grid:false,tiles:0,tile:0,done:[],kind:null,starter:null,pin:null,follow:true,shape:'auto'};
 var st=Object.assign({},DEF);
 var stats={xp:0,mins:0,days:[]};
 var src=null;            // {w,h,canvas} for photos, {w,h,a,b} for doodles
@@ -386,17 +403,56 @@ function refresh(){ // lets the "Working" message paint before heavy processing
 }
 
 /* ---------- position ---------- */
-var hideArt=false,blinkOff=false;
+var hideArt=false,blinkOff=false,pinning=false,draft=null;
+function solve(A,b){
+  var n=b.length,i,j,k;
+  for(i=0;i<n;i++){
+    var m=i;for(k=i+1;k<n;k++)if(Math.abs(A[k][i])>Math.abs(A[m][i]))m=k;
+    var t=A[i];A[i]=A[m];A[m]=t;var u=b[i];b[i]=b[m];b[m]=u;
+    if(Math.abs(A[i][i])<1e-10)return null;
+    for(k=i+1;k<n;k++){var f=A[k][i]/A[i][i];for(j=i;j<n;j++)A[k][j]-=f*A[i][j];b[k]-=f*b[i]}
+  }
+  for(i=n-1;i>=0;i--){for(j=i+1;j<n;j++)b[i]-=A[i][j]*b[j];b[i]/=A[i][i]}
+  return b;
+}
+// 3x3 matrix that maps the flat paper (pw x ph) onto the four dots on screen
+function homography(pin){
+  var src4=[[0,0],[pin.pw,0],[pin.pw,pin.ph],[0,pin.ph]],A=[],b=[];
+  src4.forEach(function(p,i){
+    var x=p[0],y=p[1],u=pin.pts[i][0],v=pin.pts[i][1];
+    A.push([x,y,1,0,0,0,-u*x,-u*y]);b.push(u);
+    A.push([0,0,0,x,y,1,-v*x,-v*y]);b.push(v);
+  });
+  var s=solve(A,b);return s?s.concat(1):null;
+}
+function project(m,x,y){var w=m[6]*x+m[7]*y+m[8];return [(m[0]*x+m[1]*y+m[2])/w,(m[3]*x+m[4]*y+m[5])/w]}
+function invert(m){
+  var a=m[0],b=m[1],c=m[2],d=m[3],e=m[4],f=m[5],g=m[6],k=m[7],i=m[8];
+  return [e*i-f*k,c*k-b*i,b*f-c*e,f*g-d*i,a*i-c*g,c*d-a*f,d*k-e*g,b*g-a*k,a*e-b*d];
+}
+function toPaper(x,y){
+  if(!st.pin)return [x,y];
+  var m=homography(st.pin);return m?project(invert(m),x,y):[x,y];
+}
 function apply(){
-  art.style.transform='translate('+st.x+'px,'+st.y+'px) rotate('+st.r+'rad) scale('+(st.s*st.flip)+','+st.s+')';
+  var c=Math.cos(st.r),s=Math.sin(st.r),sx=st.s*st.flip,sy=st.s;
+  var T=[c*sx,-s*sy,st.x, s*sx,c*sy,st.y, 0,0,1];
+  var pin=draft||st.pin,H=pin?homography(pin):null,M=T;
+  if(H){
+    M=[];
+    for(var r=0;r<3;r++)for(var k=0;k<3;k++)M[r*3+k]=H[r*3]*T[k]+H[r*3+1]*T[3+k]+H[r*3+2]*T[6+k];
+    M=M.map(function(v){return v/M[8]});
+  }
+  art.style.transform='matrix3d('+[M[0],M[3],0,M[6], M[1],M[4],0,M[7], 0,0,1,0, M[2],M[5],0,M[8]].join(',')+')';
   art.style.filter=(st.bw&&st.mode==='photo'?'grayscale(1) ':'')+'contrast('+(st.ct/100)+')';
-  art.style.opacity=(!src||hideArt||blinkOff)?0:st.op/100;
+  art.style.opacity=(!src||hideArt||blinkOff||(pinning&&!draft))?0:st.op/100;
 }
 function fit(){
   if(!src)return;
-  var vw=stage.clientWidth,vh=stage.clientHeight;
-  st.s=Math.min(vw/src.w,(vh-260>200?vh-260:vh)/src.h)*0.95;st.r=0;st.flip=1;
-  st.x=(vw-src.w*st.s)/2;st.y=(vh-src.h*st.s)/2-30;
+  var p=draft||st.pin,vw=p?p.pw:stage.clientWidth,vh=p?p.ph:stage.clientHeight;
+  var room=p?vh:(vh-260>200?vh-260:vh);
+  st.s=Math.min(vw/src.w,room/src.h)*0.95;st.r=0;st.flip=1;
+  st.x=(vw-src.w*st.s)/2;st.y=(vh-src.h*st.s)/2-(p?0:30);
 }
 function center(){
   var w=src.w*st.s/2*st.flip,h=src.h*st.s/2;
@@ -416,12 +472,12 @@ stage.addEventListener('pointerdown',function(e){
   if(!src)return;
   if(st.locked){toast('Locked. Tap Unlock to move it.',1200);return}
   try{stage.setPointerCapture(e.pointerId)}catch(err){}
-  ptrs[e.pointerId]={x:e.clientX,y:e.clientY};last=measure();
+  var q=toPaper(e.clientX,e.clientY);ptrs[e.pointerId]={x:q[0],y:q[1]};last=measure();
 });
 stage.addEventListener('pointermove',function(e){
   var prev=ptrs[e.pointerId];if(!prev)return;
-  ptrs[e.pointerId]={x:e.clientX,y:e.clientY};
-  if(Object.keys(ptrs).length===1){st.x+=e.clientX-prev.x;st.y+=e.clientY-prev.y}
+  var q=toPaper(e.clientX,e.clientY);ptrs[e.pointerId]={x:q[0],y:q[1]};
+  if(Object.keys(ptrs).length===1){st.x+=q[0]-prev.x;st.y+=q[1]-prev.y}
   else{
     var m=measure();
     if(last&&m&&last.d>0){
@@ -446,7 +502,7 @@ var STEPS={shapes:['Step 1: only the big shapes','Loose and light. Messy is fine
 function coach(){
   var main,sub='',done=false;
   if(!src){main='Pick something to draw';sub='Tap Image. A doodle takes 2 minutes.'}
-  else if(!st.locked){main='Line it up with your paper';sub='Drag, pinch, twist. Then tap Lock.'}
+  else if(!st.locked){main=st.pin?'Size it inside your dots':'Line it up with your paper';sub='Drag, pinch, twist. Then tap Lock.'}
   else if(st.tiles){
     if(st.done.length>=st.tiles*st.tiles){main='Every square done!';sub='Pick a new Look or a new picture.'}
     else{main='Just square '+(st.tile+1)+' of '+st.tiles*st.tiles;sub=st.done.length+' finished';done=true}
@@ -480,6 +536,8 @@ function ui(){
   all('[data-tiles]').forEach(function(b){b.classList.toggle('on',+b.dataset.tiles===st.tiles)});
   $('bw').classList.toggle('on',st.bw);$('gridBtn').classList.toggle('on',st.grid);$('flip').classList.toggle('on',st.flip<0);
   $('amtRow').hidden=!(src&&src.canvas&&/shapes|lines|detail/.test(st.mode));
+  $('pinBtn').textContent=st.pin?'Unpin':'Pin dots';$('pinBtn').classList.toggle('on',!!st.pin);
+  $('follow').hidden=!st.pin;$('follow').classList.toggle('on',st.follow);
   $('op').value=st.op;$('ct').value=st.ct;$('amt').value=st.amt;
   coach();
 }
@@ -668,6 +726,160 @@ $('reset').addEventListener('click',function(){if(!src)return;st.locked=false;fi
 function chrome_(on){['dock','side','coach','xpbar'].forEach(function(id){$(id).hidden=!on});$('show').hidden=on}
 $('hide').addEventListener('click',function(){closeSheets();chrome_(false)});
 $('show').addEventListener('click',function(){chrome_(true)});
+
+/* ---------- dots: find, pin, follow ---------- */
+var probe=mk(64,64),probeX=probe.getContext('2d',{willReadFrequently:true});
+var areas=[0,0,0,0],seen=[false,false,false,false],lostFrames=0;
+function videoMap(){ // how the camera picture is placed on the screen (object-fit: cover)
+  var vw=cam.videoWidth,vh=cam.videoHeight,W=stage.clientWidth,H=stage.clientHeight,k=Math.max(W/vw,H/vh);
+  return {k:k,ox:(W-vw*k)/2,oy:(H-vh*k)/2};
+}
+// look for a small dark dot near a screen point
+function findDot(x,y,radius,wantArea){
+  if(!cam.videoWidth)return null;
+  var v=videoMap(),half=radius/v.k,sx=(x-v.ox)/v.k-half,sy=(y-v.oy)/v.k-half,N=64;
+  if(sx<0||sy<0||sx+half*2>cam.videoWidth||sy+half*2>cam.videoHeight)return null;
+  probeX.drawImage(cam,sx,sy,half*2,half*2,0,0,N,N);
+  var d=probeX.getImageData(0,0,N,N).data,g=new Float32Array(N*N),sum=0,min=255,i;
+  for(i=0;i<N*N;i++){g[i]=0.299*d[i*4]+0.587*d[i*4+1]+0.114*d[i*4+2];sum+=g[i];if(g[i]<min)min=g[i]}
+  var mean=sum/(N*N);
+  if(mean-min<35)return null;
+  var th=mean-Math.max(28,(mean-min)*0.5),done=new Uint8Array(N*N),best=null,px=(2*radius/N)*(2*radius/N);
+  for(i=0;i<N*N;i++){
+    if(done[i]||g[i]>th)continue;
+    var stack=[i],n=0,mx=0,my=0,edge=false,x0=N,x1=0,y0=N,y1=0;done[i]=1;
+    while(stack.length){
+      var c=stack.pop(),cx=c%N,cy=(c/N)|0;n++;mx+=cx;my+=cy;
+      if(!cx||!cy||cx===N-1||cy===N-1)edge=true;
+      x0=Math.min(x0,cx);x1=Math.max(x1,cx);y0=Math.min(y0,cy);y1=Math.max(y1,cy);
+      [cx>0?c-1:-1,cx<N-1?c+1:-1,c-N,c+N].forEach(function(q){if(q>=0&&q<N*N&&!done[q]&&g[q]<=th){done[q]=1;stack.push(q)}});
+    }
+    var bw=x1-x0+1,bh=y1-y0+1,area=n*px; // round, solid, not a line or a hand
+    if(edge||n<5||n>N*N*0.2||Math.max(bw,bh)>2.5*Math.min(bw,bh)||n<bw*bh*0.45)continue;
+    if(wantArea&&(area<wantArea*0.35||area>wantArea*2.8))continue;
+    var X=x-radius+(mx/n+0.5)*(2*radius/N),Y=y-radius+(my/n+0.5)*(2*radius/N),dist=Math.hypot(X-x,Y-y);
+    if(!best||dist<best.dist)best={x:X,y:Y,area:area,dist:dist};
+  }
+  return best;
+}
+function order(pts){ // top-left, top-right, bottom-right, bottom-left
+  var cx=0,cy=0;pts.forEach(function(p){cx+=p[0]/4;cy+=p[1]/4});
+  var o=pts.slice().sort(function(a,b){return Math.atan2(a[1]-cy,a[0]-cx)-Math.atan2(b[1]-cy,b[0]-cx)});
+  var first=0;o.forEach(function(p,i){if(p[0]+p[1]<o[first][0]+o[first][1])first=i});
+  return o.slice(first).concat(o.slice(0,first));
+}
+function convex(p){
+  var sign=0;
+  for(var i=0;i<4;i++){
+    var a=p[i],b=p[(i+1)%4],c=p[(i+2)%4],z=(b[0]-a[0])*(c[1]-b[1])-(b[1]-a[1])*(c[0]-b[0]);
+    if(Math.abs(z)<50)return false;
+    if(sign&&sign!==(z>0?1:-1))return false;
+    sign=z>0?1:-1;
+  }
+  return true;
+}
+function makePin(pts){
+  var p=order(pts);if(!convex(p))return null;
+  var d=function(a,b){return Math.hypot(p[a][0]-p[b][0],p[a][1]-p[b][1])};
+  var ratio=(d(0,3)+d(1,2))/(d(0,1)+d(3,2)); // height / width
+  var fixed={letter:11/8.5,a4:1.414,square:1}[st.shape];
+  if(fixed)ratio=ratio>=1?fixed:1/fixed;
+  return {pts:p,pw:1000,ph:1000*ratio};
+}
+
+/* pin screen */
+var raw=[],drag=-1,off=[0,0];
+function marks(list,found){
+  var m=$('marks');
+  while(m.children.length<list.length)m.appendChild(document.createElement('div'));
+  while(m.children.length>list.length)m.removeChild(m.lastChild);
+  list.forEach(function(p,i){var e=m.children[i];e.className='mark'+(found&&found[i]?' found':'');e.style.left=p[0]+'px';e.style.top=p[1]+'px'});
+}
+function preview(){
+  marks(raw);
+  var was=draft;draft=raw.length===4?makePin(raw):null;
+  if(draft&&!was)fit();
+  $('pinText').textContent=raw.length<4?'Tap your dots ('+raw.length+' of 4). Drag a ring to nudge it.':draft?'Looks good? Tap Pin it.':'Those four cross over. Drag them to the corners.';
+  apply();
+}
+function pinMode(on){
+  pinning=on;draft=null;raw=[];drag=-1;
+  $('pinLayer').hidden=$('pinPanel').hidden=!on;
+  ['dock','side','coach'].forEach(function(id){$(id).hidden=on});
+  marks([]);
+  all('[data-shape]').forEach(function(b){b.classList.toggle('on',b.dataset.shape===st.shape)});
+  if(on)preview(); else apply();
+}
+function snap(i){
+  var f=findDot(raw[i][0],raw[i][1],34);
+  areas[i]=f?f.area:0;
+  if(f)raw[i]=[f.x,f.y];
+}
+var layer=$('pinLayer');
+layer.addEventListener('pointerdown',function(e){
+  var x=e.clientX,y=e.clientY;
+  drag=-1;raw.forEach(function(p,i){if(Math.hypot(p[0]-x,p[1]-y)<40)drag=i});
+  if(drag<0){if(raw.length>=4)return;raw.push([x,y]);drag=raw.length-1}
+  off=[raw[drag][0]-x,raw[drag][1]-y];
+  try{layer.setPointerCapture(e.pointerId)}catch(err){}
+  preview();
+});
+layer.addEventListener('pointermove',function(e){if(drag<0)return;raw[drag]=[e.clientX+off[0],e.clientY+off[1]];preview()});
+function drop(){if(drag<0)return;snap(drag);drag=-1;preview()}
+layer.addEventListener('pointerup',drop);layer.addEventListener('pointercancel',drop);
+$('pinBtn').addEventListener('click',function(){
+  closeSheets();
+  if(st.pin){st.pin=null;fit();marks([]);apply();ui();save();return}
+  if(!src){toast('Pick a picture first');return}
+  if(blinkT)$('blink').click();
+  st.locked=false;realign(false);ui();pinMode(true);
+});
+$('pinCancel').addEventListener('click',function(){pinMode(false);fit();apply();ui()});
+$('pinClear').addEventListener('click',function(){raw=[];areas=[0,0,0,0];preview()});
+all('[data-shape]').forEach(function(b){b.addEventListener('click',function(){
+  st.shape=b.dataset.shape;all('[data-shape]').forEach(function(o){o.classList.toggle('on',o===b)});
+  draft=null;preview();save();
+})});
+$('pinOk').addEventListener('click',function(){
+  if(!draft){toast('Tap all four dots first');return}
+  // keep each dot's size matched to its corner after sorting
+  var sized=draft.pts.map(function(p){var f=findDot(p[0],p[1],34);return f?f.area:0});
+  var found=sized.filter(Boolean).length;
+  st.pin=draft;areas=sized;st.follow=found>=3;lostFrames=0;
+  pinMode(false);ui();save();
+  toast(st.follow?'Pinned. Following your dots.':'Pinned. I could not read the dots, so it will stay put.',2600);chime([659,988]);
+});
+$('follow').addEventListener('click',function(){st.follow=!st.follow;lostFrames=0;if(!st.follow)marks([]);ui();save()});
+
+/* follow the dots as the phone moves */
+function track4(){
+  if(!st.pin||!st.follow||pinning||document.hidden||!cam.videoWidth)return;
+  var old=st.pin.pts,reach=Math.min(110,40+lostFrames*6),hits=[];
+  old.forEach(function(p,i){
+    var f=findDot(p[0],p[1],reach,areas[i]);
+    seen[i]=!!f;if(f)hits.push({i:i,from:p,to:[f.x,f.y],area:f.area});
+  });
+  if(hits.length<2){lostFrames++;marks(old,seen);return}
+  lostFrames=0;
+  // work out how the whole view moved, to carry along any dot that is hidden
+  var a=[0,0],b=[0,0],n=hits.length,re=0,im=0,den=0;
+  hits.forEach(function(h){a[0]+=h.from[0]/n;a[1]+=h.from[1]/n;b[0]+=h.to[0]/n;b[1]+=h.to[1]/n});
+  hits.forEach(function(h){
+    var x=h.from[0]-a[0],y=h.from[1]-a[1],u=h.to[0]-b[0],v=h.to[1]-b[1];
+    re+=x*u+y*v;im+=x*v-y*u;den+=x*x+y*y;
+  });
+  if(!den)return;re/=den;im/=den;
+  var next=old.map(function(p){var x=p[0]-a[0],y=p[1]-a[1];return [b[0]+re*x-im*y,b[1]+im*x+re*y]});
+  hits.forEach(function(h){
+    var jump=Math.hypot(h.to[0]-h.from[0],h.to[1]-h.from[1]),k=jump<3?0.35:0.85; // calm jitter, keep up with moves
+    next[h.i]=[h.from[0]+(h.to[0]-h.from[0])*k,h.from[1]+(h.to[1]-h.from[1])*k];
+    areas[h.i]=areas[h.i]?areas[h.i]*0.8+h.area*0.2:h.area;
+  });
+  if(convex(next))st.pin.pts=next;
+  marks(st.pin.pts,seen);apply();
+}
+var trackN=0;
+setInterval(function(){track4();if(st.pin&&++trackN%30===0)save()},66);
 
 /* ---------- camera and screen ---------- */
 function say(t){$('camMsg').textContent=t;$('camMsg').hidden=!t}
